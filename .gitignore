@@ -1,0 +1,18 @@
+# secrets - Gmail app password
+.env
+**/.env
+
+# browser profiles = saved Naukri / LinkedIn logins (cookies)
+**/radar_profile/
+**/browser_profile/
+**/chrome_profile/
+
+# runtime output / personal data
+**/job_radar.log
+**/seen_jobs.json
+**/report.html
+**/debug_*.png
+**/*.bak*
+**/__pycache__/
+venv/
+**/venv/
