@@ -15,7 +15,18 @@ Settings come from a file named .env next to this script:
     GMAIL_APP_PASSWORD=xxxxxxxxxxxxxxxx
     TO_EMAIL=ragulbenjamin410@gmail.com
 
-This script only READS job lists. It never applies, saves or messages anyone.
+Optional in .env (used when you answer "yes" to apply):
+    MATCH_KEYWORDS=python,django,backend     only apply when the job title has one of these words
+                                             (empty = every job recommended for your profile)
+    SKIP_KEYWORDS=intern,sales               never apply when the title has one of these words
+
+APPLY:        at the start it asks  "Apply to jobs that match your profile? (yes/no)"
+                yes -> applies (Naukri "Apply", LinkedIn "Easy Apply" only) and emails the applied list
+                no  -> only emails the job list, applies to nothing
+              --apply yes / --apply no answers it without asking (for scheduled runs);
+              --max-apply N  caps applications per run (default 10).
+Jobs that need extra questions answered, or apply on the company's own site, are NOT applied -
+they are listed in the email as "Apply yourself".
 """
 
 import argparse
@@ -35,6 +46,7 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 SEEN_FILE = HERE / "seen_jobs.json"         # job ids already emailed, so you only get NEW ones
+APPLIED_FILE = HERE / "applied_jobs.json"   # jobs this script applied to, so it never applies twice
 LOG_FILE = HERE / "job_radar.log"
 PROFILE_DIR = HERE / "radar_profile"         # the script's own Chrome profile (keeps the logins)
 
@@ -71,12 +83,32 @@ def save_seen(seen):
     SEEN_FILE.write_text(json.dumps(sorted(seen), indent=0), encoding="utf-8")
 
 
+def load_applied():
+    if APPLIED_FILE.exists():
+        return json.loads(APPLIED_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_applied(applied):
+    APPLIED_FILE.write_text(json.dumps(applied, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
 def report_blocked(page, site, notes):
     shot = HERE / f"debug_{site.lower()}.png"
     try:
         page.screenshot(path=str(shot))
     except Exception:
         pass
+    try:
+        denied = "access denied" in page.inner_text("body", timeout=3000).lower()[:600]
+    except Exception:
+        denied = False
+    if denied:
+        log(f"{site}: ACCESS DENIED by the site's firewall (not a login problem). Page was: {page.url}  "
+            f"(screenshot: {shot.name})")
+        notes.append(f"{site} returned 'Access Denied' (its firewall blocked this run, the login is fine) - "
+                     f"see {shot.name}. Try again later, or run:  python job_radar.py --show")
+        return
     log(f"{site}: NOT LOGGED IN / blocked. Page was: {page.url}  (screenshot: {shot.name})")
     notes.append(f"{site} is logged out or blocked the automated browser - see {shot.name}. "
                  f"If it is a login page run:  python job_radar.py --login")
@@ -298,6 +330,125 @@ def posted_age_days(posted):
     return n
 
 
+# ---------------------------------------------------------------- apply
+def keywords(name):
+    return [k.strip().lower() for k in os.environ.get(name, "").split(",") if k.strip()]
+
+
+def matches_profile(job):
+    """Every job here is already 'recommended for your profile'; MATCH/SKIP_KEYWORDS narrow it further."""
+    title = (job.get("title") or "").lower()
+    if any(k in title for k in keywords("SKIP_KEYWORDS")):
+        return False
+    want = keywords("MATCH_KEYWORDS")
+    return not want or any(k in title for k in want)
+
+
+def body_text(page):
+    try:
+        return page.inner_text("body", timeout=5000).lower()
+    except Exception:
+        return ""
+
+
+def apply_naukri(page, job):
+    """Returns (status, reason). status: applied / skipped."""
+    page.goto(job["url"], wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(4000)
+    if is_login_or_captcha(page):
+        return "skipped", "Naukri blocked / logged out"
+    if page.get_by_role("button", name=re.compile(r"company site", re.I)).count():
+        return "skipped", "applies on company site"
+    if page.get_by_role("button", name=re.compile(r"^\s*applied\s*$", re.I)).count():
+        return "applied", "already applied earlier"
+    btn = page.get_by_role("button", name=re.compile(r"^\s*apply\s*$", re.I))
+    if not btn.count():
+        return "skipped", "no Apply button"
+    btn.first.click(timeout=10000)
+    page.wait_for_timeout(5000)
+    # Naukri asks recruiter questions in a chat drawer - the application is NOT sent until answered
+    if page.locator("[class*='chatbot_Drawer'], [class*='chatbot_DrawerContentWrapper']").count():
+        return "skipped", "needs recruiter questions answered"
+    txt = body_text(page)
+    if ("successfully applied" in txt or "applied to" in txt
+            or page.get_by_role("button", name=re.compile(r"^\s*applied\s*$", re.I)).count()):
+        return "applied", ""
+    return "skipped", "Apply clicked but no confirmation - check on Naukri"
+
+
+def linkedin_discard(page):
+    for name in (r"^dismiss$", r"^discard$"):
+        try:
+            page.get_by_role("button", name=re.compile(name, re.I)).first.click(timeout=3000)
+            page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+
+def apply_linkedin(page, job):
+    """Easy Apply only, and only when every step is already filled in (LinkedIn remembers your answers)."""
+    page.goto(job["url"], wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_timeout(5000)
+    if is_login_or_captcha(page):
+        return "skipped", "LinkedIn blocked / logged out"
+    btn = page.locator("button.jobs-apply-button, button[aria-label*='Easy Apply']").filter(
+        has_text=re.compile(r"easy apply", re.I))
+    if not btn.count():
+        if re.search(r"\bapplied\b.{0,20}\bago\b", body_text(page)[:4000]):
+            return "applied", "already applied earlier"
+        return "skipped", "not Easy Apply (company site)"
+    btn.first.click(timeout=10000)
+    page.wait_for_timeout(2500)
+    dialog = page.locator("[role='dialog']").first
+    for _ in range(10):
+        submit = dialog.get_by_role("button", name=re.compile(r"submit application", re.I))
+        if submit.count():
+            submit.first.click(timeout=10000)
+            page.wait_for_timeout(4000)
+            try:   # close the "Your application was sent" box
+                page.get_by_role("button", name=re.compile(r"^(done|dismiss)$", re.I)).first.click(timeout=3000)
+            except Exception:
+                pass
+            return "applied", ""
+        step = dialog.get_by_role("button", name=re.compile(r"^(next|review|continue to next step|review your application)$", re.I))
+        if not step.count():
+            linkedin_discard(page)
+            return "skipped", "Easy Apply form not understood"
+        step.first.click(timeout=10000)
+        page.wait_for_timeout(1500)
+        if dialog.locator(".artdeco-inline-feedback--error, [data-test-form-element-error-messages]").count():
+            linkedin_discard(page)
+            return "skipped", "needs questions answered"
+    linkedin_discard(page)
+    return "skipped", "Easy Apply has too many steps"
+
+
+def apply_jobs(page, jobs, applied_store, max_apply):
+    """Apply to `jobs` in order until max_apply new applications. Returns (applied, skipped) lists."""
+    done, skipped = [], []
+    for j in jobs:
+        if len(done) >= max_apply:
+            break
+        fn = apply_naukri if j["source"] == "Naukri" else apply_linkedin
+        try:
+            status, reason = fn(page, j)
+        except Exception as e:
+            status, reason = "skipped", f"error: {e.__class__.__name__}"
+        j["apply_reason"] = reason
+        log(f"Apply {j['source']}: {status} - {j.get('title')} @ {j.get('company')} {('(' + reason + ')') if reason else ''}")
+        if status == "applied":
+            applied_store[f"{j['source']}-{j['jobId']}"] = {
+                "title": j.get("title"), "company": j.get("company"), "url": j.get("url"),
+                "date": datetime.now().strftime("%Y-%m-%d %H:%M"), "note": reason}
+            save_applied(applied_store)
+            if reason != "already applied earlier":
+                done.append(j)
+        else:
+            skipped.append(j)
+        page.wait_for_timeout(3000)              # go slowly, like a person
+    return done, skipped
+
+
 # ---------------------------------------------------------------- email
 def build_html(new_jobs, notes, today, days=None):
     def rows(jobs, prefix):
@@ -330,6 +481,32 @@ def build_html(new_jobs, notes, today, days=None):
             parts.append(f"<table border='1' cellpadding='5' style='{style}'>{head}{rows(jobs, prefix)}</table>")
         else:
             parts.append(f"<p>No jobs posted in the last {days} days.</p>" if days else "<p>No jobs.</p>")
+    return "".join(parts)
+
+
+def build_apply_html(applied, skipped, max_apply):
+    style = "border-collapse:collapse;font-family:Arial;font-size:13px"
+
+    def table(jobs, with_reason):
+        head = ("<tr style='background:#eee'><th>#</th><th>Source</th><th>Title</th><th>Company</th>"
+                "<th>Location</th>" + ("<th>Why not applied</th>" if with_reason else "") + "</tr>")
+        rows = []
+        for i, j in enumerate(jobs, 1):
+            e = {k: html.escape(str(j.get(k, "") or "")) for k in
+                 ("source", "title", "url", "company", "location", "apply_reason")}
+            rows.append(f"<tr><td>{i}</td><td>{e['source']}</td><td><a href='{e['url']}'>{e['title'] or 'Job'}</a></td>"
+                        f"<td>{e['company']}</td><td>{e['location']}</td>"
+                        + (f"<td>{e['apply_reason']}</td>" if with_reason else "") + "</tr>")
+        return f"<table border='1' cellpadding='5' style='{style}'>{head}{''.join(rows)}</table>"
+
+    parts = [f"<h2 style='color:#0a7d32'>Applied jobs ({len(applied)})</h2>"]
+    parts.append(table(applied, False) if applied else "<p>No new applications were sent this run.</p>")
+    if len(applied) >= max_apply:
+        parts.append(f"<p>Stopped at the limit of {max_apply} applications for this run.</p>")
+    if skipped:
+        parts.append(f"<h3>Apply yourself ({len(skipped)}) - matched your profile but could not be applied automatically</h3>")
+        parts.append(table(skipped, True))
+    parts.append("<hr>")
     return "".join(parts)
 
 
@@ -385,7 +562,8 @@ def login_mode():
     log("Login mode finished - session saved in radar_profile/")
 
 
-def collect_jobs(notes, show):
+def collect_jobs(notes, show, after=None):
+    """after(page, jobs) runs in the same logged-in browser before it closes (used for applying)."""
     jobs = []
     with sync_playwright() as p:
         ctx = open_context(p, headless=not show)
@@ -396,6 +574,12 @@ def collect_jobs(notes, show):
             except Exception as e:
                 notes.append(f"{fn.__name__.replace('get_', '').title()} failed: {e}")
                 log(f"ERROR {fn.__name__}: {e}")
+        if after:
+            try:
+                after(page, jobs)
+            except Exception as e:
+                notes.append(f"Applying stopped with an error: {e}")
+                log(f"ERROR apply: {e}")
         ctx.close()
     return jobs
 
@@ -409,6 +593,8 @@ def main():
     ap.add_argument("--only-new", action="store_true", help="send only jobs not sent in an earlier email")
     ap.add_argument("--always-email", action="store_true", help="email even when there are no jobs")
     ap.add_argument("--dry-run", action="store_true", help="don't send email, save report.html")
+    ap.add_argument("--apply", choices=["yes", "no"], help="answer the 'apply?' question without asking")
+    ap.add_argument("--max-apply", type=int, default=10, help="most applications to send in one run (default 10)")
     args = ap.parse_args()
     load_env()
 
@@ -416,13 +602,43 @@ def main():
         login_mode()
         return
 
-    notes = []
-    jobs = collect_jobs(notes, args.show)
+    answer = args.apply
+    if answer is None:
+        if sys.stdin.isatty():
+            while answer not in ("yes", "no"):
+                reply = input("Apply to jobs that match your profile? (yes/no): ").strip().lower()
+                answer = {"y": "yes", "n": "no"}.get(reply, reply)
+        else:
+            answer = "no"                          # scheduled run with no --apply: never apply
+    do_apply = answer == "yes" and not args.dry_run
+    if answer == "yes" and args.dry_run:
+        log("DRY RUN: not applying to anything")
+    log(f"Apply to matched jobs: {'YES (max ' + str(args.max_apply) + ')' if do_apply else 'NO - email only'}")
 
     seen = load_seen()
-    for j in jobs:
-        j["age"] = posted_age_days(j.get("posted"))
-        j["is_new"] = f"{j['source']}-{j['jobId']}" not in seen
+    applied_store = load_applied()
+    applied, skipped = [], []
+
+    def mark(jobs):
+        for j in jobs:
+            j["age"] = posted_age_days(j.get("posted"))
+            j["is_new"] = f"{j['source']}-{j['jobId']}" not in seen
+
+    def apply_step(page, jobs):
+        mark(jobs)
+        targets = [j for j in jobs
+                   if (j["age"] is None or j["age"] <= args.days)
+                   and f"{j['source']}-{j['jobId']}" not in applied_store
+                   and matches_profile(j)]
+        targets.sort(key=lambda j: (j["age"] is None, j["age"] or 0))
+        log(f"Applying: {len(targets)} matched jobs not applied before (max {args.max_apply} this run)")
+        a, sk = apply_jobs(page, targets, applied_store, args.max_apply)
+        applied.extend(a)
+        skipped.extend(sk)
+
+    notes = []
+    jobs = collect_jobs(notes, args.show, apply_step if do_apply else None)
+    mark(jobs)
     # recently added = posted within --days (jobs with no posted date are kept so nothing is lost)
     new_jobs = [j for j in jobs if j["age"] is None or j["age"] <= args.days]
     if args.only_new:
@@ -436,13 +652,16 @@ def main():
     subject = (f"Job Radar – {today}: {len(new_jobs)} jobs from last {args.days} days, {n_new} new "
                f"(Naukri {nk}, LinkedIn {li})")
     body = build_html(new_jobs, notes, today, args.days)
+    if do_apply:
+        subject = f"Applied {len(applied)} jobs | " + subject
+        body = build_apply_html(applied, skipped, args.max_apply) + body
 
     if args.dry_run:
         (HERE / "report.html").write_text(body, encoding="utf-8")
         log(f"DRY RUN: {subject} -> report.html (not emailed, seen list not updated)")
         return
 
-    if not new_jobs and not args.always_email:
+    if not new_jobs and not applied and not args.always_email:
         for n in notes:
             log(f"NOTE: {n}")
         log(f"No jobs to send - email not sent ({subject})")
