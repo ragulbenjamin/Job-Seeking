@@ -34,7 +34,9 @@ import html
 import json
 import os
 import re
+import shutil
 import smtplib
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -519,9 +521,22 @@ def send_email(subject, body_html):
     msg = MIMEMultipart("alternative")
     msg["Subject"], msg["From"], msg["To"] = subject, user, to
     msg.attach(MIMEText(body_html, "html", "utf-8"))
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
-        s.login(user, pwd)
-        s.sendmail(user, [to], msg.as_string())
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
+            try:
+                s.login(user, pwd)
+            except smtplib.SMTPServerDisconnected as e:   # Gmail sometimes just hangs up on a bad password
+                raise smtplib.SMTPAuthenticationError(535, str(e)) from e
+            s.sendmail(user, [to], msg.as_string())
+    except smtplib.SMTPAuthenticationError:
+        warn = ("Gmail App Password is expired or wrong - the job email was NOT sent. "
+                "Make a new one at https://myaccount.google.com/apppasswords and put it in "
+                f"GMAIL_APP_PASSWORD in {HERE / '.env'}")
+        log("PASSWORD PROBLEM: " + warn)
+        if shutil.which("notify-send"):            # desktop pop-up so a scheduled run is noticed too
+            subprocess.run(["notify-send", "-u", "critical", "Job Radar: Gmail password expired", warn],
+                           check=False)
+        raise SystemExit("\n*** " + warn + " ***\n")
     log(f"Email sent to {to}")
 
 
@@ -591,7 +606,10 @@ def main():
     ap.add_argument("--days", type=int, default=3,
                     help="send jobs posted in the last N days (default 3). Jobs without a posted date are included.")
     ap.add_argument("--only-new", action="store_true", help="send only jobs not sent in an earlier email")
-    ap.add_argument("--always-email", action="store_true", help="email even when there are no jobs")
+    ap.add_argument("--always-email", action="store_true", default=True,
+                    help="email even when there are no jobs (now the default)")
+    ap.add_argument("--skip-empty-email", dest="always_email", action="store_false",
+                    help="don't email when there are no jobs")
     ap.add_argument("--dry-run", action="store_true", help="don't send email, save report.html")
     ap.add_argument("--apply", choices=["yes", "no"], help="answer the 'apply?' question without asking")
     ap.add_argument("--max-apply", type=int, default=10, help="most applications to send in one run (default 10)")
