@@ -544,11 +544,16 @@ def send_email(subject, body_html):
 def open_context(p, headless):
     """Real Google Chrome with the script's own saved profile (falls back to Playwright's Chromium)."""
     PROFILE_DIR.mkdir(exist_ok=True)
+    # Naukri's firewall (Akamai) blocks headless Chrome ("Access Denied"), so a run without --show
+    # still starts a normal Chrome, just placed off-screen where you don't see it.
+    args = ["--disable-blink-features=AutomationControlled"]
+    if headless:
+        args += ["--window-position=-32000,-32000", "--start-minimized"]
     opts = dict(
         user_data_dir=str(PROFILE_DIR),
-        headless=headless,
+        headless=False,
         viewport={"width": 1366, "height": 900},
-        args=["--disable-blink-features=AutomationControlled"],
+        args=args,
         ignore_default_args=["--enable-automation"],
     )
     try:
@@ -693,3 +698,9 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+    # python job_radar.py --login
+    #  run commands 
+    # python job_radar.py --dry-run --apply no           ----------------->   only check jobs
+    # python job_radar.py  ------------> mail send to your email
